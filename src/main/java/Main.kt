@@ -368,13 +368,14 @@ class ReceiverServer(
             val files = HashMap<String, String>()
             session.parseBody(files)
             val msg = files["text"]
+            var reply = "Saved"
             if (msg != null) {
                 // sent as a file part so non-English text stays UTF-8
                 onItem(null, "text/plain", File(msg).readText())
             } else {
-                save(File(files["file"] ?: error("Nothing received")))
+                reply = save(File(files["file"] ?: error("Nothing received")))
             }
-            text(Response.Status.OK, "Saved")
+            text(Response.Status.OK, reply)
         } catch (e: Exception) {
             text(Response.Status.INTERNAL_ERROR, e.message ?: "Upload failed")
         }
@@ -423,7 +424,7 @@ class ReceiverServer(
         }
     }
 
-    private fun save(file: File) {
+    private fun save(file: File): String {
         val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, info)
         val mime = info.outMimeType ?: videoMime(file) ?: error("Not an image or video")
@@ -434,8 +435,9 @@ class ReceiverServer(
         val target = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
 
+        val name = "qr_${System.currentTimeMillis()}.$ext"
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "qr_${System.currentTimeMillis()}.$ext")
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, mime)
             put(MediaStore.Images.Media.RELATIVE_PATH, folder)
             put(MediaStore.Images.Media.IS_PENDING, 1)
@@ -451,6 +453,10 @@ class ReceiverServer(
             throw e
         }
         onItem(uri, mime, null)
+        // lets the sender page fetch the thumbnail and the file back by id
+        val item = Outgoing(uri = uri, name = name)
+        shared[item.id] = item
+        return "${item.id}\n$name"
     }
 
     private fun text(status: Response.Status, body: String) =
@@ -466,7 +472,7 @@ label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
 #box{border:2px dashed #555;min-height:80px}textarea{background:#222;color:#eee;min-height:120px}[hidden]{display:none!important}
 .row{display:flex;align-items:center;gap:12px;background:#222;border-radius:14px;padding:12px;margin:12px 0;color:#eee;text-decoration:none;text-align:left}
 .row>.th{width:56px;height:56px;flex:none;object-fit:cover;border-radius:8px;background:#333;display:flex;align-items:center;justify-content:center;font-size:28px;overflow:hidden}
-.row>span{min-width:0;word-break:break-word}.row small{display:block;color:#3b82f6;font-size:16px}
+.row>span{min-width:0;word-break:break-word}.row small{display:inline-block;margin-top:8px;padding:8px 14px;border-radius:8px;background:#3b82f6;color:#fff;font-size:16px}
 </style></head><body>
 <label>Pick &amp; Send Photo / Video<input id="f" type="file" accept="image/*,video/*" hidden></label>
 <button id="p">Paste &amp; Send from Clipboard</button>
@@ -486,7 +492,7 @@ function send(data,field){
   var x=new XMLHttpRequest();x.open('POST','/');
   x.upload.onprogress=function(e){if(e.lengthComputable)s.textContent='Sending '+Math.round(e.loaded*100/e.total)+'%';};
   x.onload=function(){s.textContent=x.status==200?'✅ Sent':'❌ '+x.responseText;
-    if(x.status==200&&!field)sent(data);};
+    if(x.status==200&&!field){var a=x.responseText.split('\n');received(a[0],a[1],'sent');}};
   x.onerror=function(){s.textContent='❌ Receiver not reachable';};
   s.textContent='Sending…';x.send(d);
 }
@@ -497,17 +503,11 @@ function row(box,th,name,hint){
   return {a:a,hint:h};
 }
 function icon(){var d=document.createElement('div');d.textContent='📄';return d;}
-function sent(file){
-  var u=URL.createObjectURL(file),video=file.type.indexOf('video/')===0;
-  var th=document.createElement(video?'video':'img');
-  if(video){th.muted=true;th.preload='metadata';th.src=u+'#t=0.1';}else th.src=u;
-  row(document.getElementById('sent'),th,file.name||'Pasted image','Tap to open').a.href=u;
-}
-function received(id,name){
+function received(id,name,list){
   var th=document.createElement('img');
   th.onerror=function(){var d=icon();d.className='th';th.replaceWith(d);};
   th.src='/thumb?id='+id;
-  var r=row(document.getElementById('got'),th,name,'Tap to download');
+  var r=row(document.getElementById(list),th,name,'⬇ Tap to download');
   r.a.href='/get?id='+id;r.a.setAttribute('download',name);
   r.a.onclick=function(){setTimeout(function(){
     r.a.removeAttribute('download');r.a.href='/get?view=1&id='+id;
@@ -541,7 +541,7 @@ async function poll(){
     if(a[0]&&a[0]!==last){
       var isText=a[1]==='text';
       if(isText){rt.value=await (await fetch('/get',{cache:'no-store'})).text();cp.textContent='Copy Text';}
-      else received(a[0],a[2]);
+      else received(a[0],a[2],'got');
       if(isText)rt.hidden=cp.hidden=false;
       document.getElementById('in').hidden=false;last=a[0];
     }}catch(e){}
