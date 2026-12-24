@@ -94,7 +94,12 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             toast("Server failed: ${e.message}")
         }
-        if (direct()) startDirect()
+        // Android 9 and older need storage permission; ask for everything at once
+        if (Build.VERSION.SDK_INT < 29 &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 2)
+        else if (direct()) startDirect()
     }
 
     // Re-read the IP after returning from Wi-Fi / hotspot settings
@@ -243,14 +248,39 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         if (code != 2) return
-        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) createGroup()
-        else toast("Permission denied")
+        val wifiPermission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
+            else Manifest.permission.ACCESS_FINE_LOCATION
+        if (checkSelfPermission(wifiPermission) != PackageManager.PERMISSION_GRANTED) toast("Permission denied")
+        else if (direct()) createGroup()
     }
 
     @Suppress("MissingPermission")
     private fun createGroup() {
         val manager = p2p ?: return toast("Wi-Fi Direct not supported")
         val ch = channel ?: manager.initialize(this, mainLooper, null).also { channel = it }
+        val failed = "Could not start: turn on Wi-Fi (and Location), turn off hotspot"
+        if (Build.VERSION.SDK_INT < 29) {
+            // older Android picks the name and password itself, so read them back
+            val read = {
+                manager.requestGroupInfo(ch) { group ->
+                    if (group == null) toast(failed)
+                    else {
+                        getPreferences(MODE_PRIVATE).edit()
+                            .putString("dName", group.networkName)
+                            .putString("dPass", group.passphrase).apply()
+                        groupReady = true
+                        refresh()
+                    }
+                }
+            }
+            val listener = object : WifiP2pManager.ActionListener {
+                override fun onSuccess() { qr.postDelayed({ read() }, 2000) }
+                // busy usually means our group is already running
+                override fun onFailure(reason: Int) { read() }
+            }
+            manager.createGroup(ch, listener)
+            return
+        }
         val (name, pass) = directWifi()
         val config = WifiP2pConfig.Builder()
             .setNetworkName(name)
@@ -263,8 +293,7 @@ class MainActivity : Activity() {
                     groupReady = true
                     qr.postDelayed({ refresh() }, 1500)
                 }
-                override fun onFailure(reason: Int) =
-                    toast("Could not start: turn on Wi-Fi (and Location), turn off hotspot")
+                override fun onFailure(reason: Int) = toast(failed)
             })
         }
         // clear a group left over from an earlier run, then create ours
@@ -331,10 +360,31 @@ class MainActivity : Activity() {
 
 fun thumbnail(context: Context, uri: Uri): Bitmap? =
     try {
-        context.contentResolver.loadThumbnail(uri, Size(160, 160), null)
+        if (Build.VERSION.SDK_INT >= 29) context.contentResolver.loadThumbnail(uri, Size(160, 160), null)
+        else oldThumbnail(context, uri)
     } catch (e: Exception) {
         null
     }
+
+private fun oldThumbnail(context: Context, uri: Uri): Bitmap? {
+    val resolver = context.contentResolver
+    val type = resolver.getType(uri) ?: return null
+    if (type.startsWith("image/")) {
+        val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, options) }
+        options.inSampleSize = maxOf(1, maxOf(options.outWidth, options.outHeight) / 160)
+        options.inJustDecodeBounds = false
+        return resolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, options) }
+    }
+    if (!type.startsWith("video/")) return null
+    val r = android.media.MediaMetadataRetriever()
+    return try {
+        r.setDataSource(context, uri)
+        r.frameAtTime?.let { Bitmap.createScaledBitmap(it, 160, maxOf(1, 160 * it.height / it.width), true) }
+    } finally {
+        r.release()
+    }
+}
 
 class Outgoing(val uri: Uri? = null, val name: String = "", val text: String? = null) {
     val id = System.currentTimeMillis()
@@ -500,7 +550,7 @@ class ReceiverServer(
                     left -= n
                 }
             }
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            publish(uri)
             partials.edit().remove(key).apply()
             onItem(uri, mime, null)
             // lets the sender page fetch the thumbnail and the file back by id
@@ -513,12 +563,27 @@ class ReceiverServer(
         }
     }
 
+    @Suppress("DEPRECATION")
+    private fun publish(uri: Uri) {
+        val resolver = context.contentResolver
+        if (Build.VERSION.SDK_INT >= 29) {
+            resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        } else {
+            resolver.query(uri, arrayOf(MediaStore.MediaColumns.DATA), null, null, null)?.use {
+                if (it.moveToFirst()) android.media.MediaScannerConnection
+                    .scanFile(context, arrayOf(it.getString(0)), null, null)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun create(mime: String, original: String): Pair<Uri, String> {
         val (folder, target) = when (mime.substringBefore('/')) {
             "image" -> "Pictures" to MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             "video" -> "Movies" to MediaStore.Video.Media.EXTERNAL_CONTENT_URI
             "audio" -> "Music" to MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-            else -> "Download" to MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            else -> "Download" to if (Build.VERSION.SDK_INT >= 29) MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                else MediaStore.Files.getContentUri("external")
         }
         val name = original.ifEmpty {
             val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
@@ -527,8 +592,17 @@ class ReceiverServer(
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/QRReceiver")
-            put(MediaStore.MediaColumns.IS_PENDING, 1)
+            if (Build.VERSION.SDK_INT >= 29) {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/QRReceiver")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            } else {
+                val dir = File(android.os.Environment.getExternalStoragePublicDirectory(folder), "QRReceiver")
+                if (!dir.isDirectory && !dir.mkdirs()) error("Allow storage permission on receiver")
+                var file = File(dir, name)
+                if (file.exists()) file = File(dir, "${System.currentTimeMillis()}_$name")
+                file.createNewFile()
+                put(MediaStore.MediaColumns.DATA, file.path)
+            }
         }
         val uri = context.contentResolver.insert(target, values) ?: error("Gallery insert failed")
         return uri to name
