@@ -4,7 +4,9 @@ import android.app.Activity
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.wifi.WifiManager
+import android.net.wifi.p2p.WifiP2pConfig
+import android.net.wifi.p2p.WifiP2pManager
+import android.util.Size
 import android.os.Build
 import android.provider.OpenableColumns
 import android.content.ClipData
@@ -37,7 +39,9 @@ class MainActivity : Activity() {
     private lateinit var note: TextView
     private lateinit var wifiQr: ImageView
     private lateinit var wifiLabel: TextView
-    private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
+    private val p2p by lazy { getSystemService(WifiP2pManager::class.java) }
+    private var channel: WifiP2pManager.Channel? = null
+    private var groupReady = false
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -81,8 +85,8 @@ class MainActivity : Activity() {
                 text = "Send text to sender"
                 setOnClickListener { sendText() }
             }, -1, -2)
-            addView(files, -1, -2)
             addView(note, -1, -2)
+            addView(files, -1, -2)
         }
         setContentView(ScrollView(this).apply { addView(box) })
 
@@ -92,6 +96,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) {
             toast("Server failed: ${e.message}")
         }
+        if (direct()) startDirect()
     }
 
     // Re-read the IP after returning from Wi-Fi / hotspot settings
@@ -101,13 +106,21 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        hotspot?.close()
+        channel?.let { p2p?.removeGroup(it, null) }
         server?.stop()
         super.onDestroy()
     }
 
     private fun refresh() {
-        val (name, pass) = wifi()
+        val (name, pass) = if (direct()) directWifi() else wifi()
+        if (direct() && !groupReady) {
+            wifiQr.visibility = View.GONE
+            qr.setImageDrawable(null)
+            wifiLabel.text = "Permanent QR"
+            url.text = "Turn Wi-Fi on, then tap here"
+            url.setOnClickListener { startDirect() }
+            return
+        }
         if (name.isEmpty()) {
             wifiLabel.text = "1. Wi-Fi QR: set details below"
             wifiQr.visibility = View.GONE
@@ -118,7 +131,8 @@ class MainActivity : Activity() {
             draw(wifiQr, "WIFI:T:$type;S:${esc(name)};P:${esc(pass)};;")
         }
         url.setOnClickListener { refresh() }
-        val ip = localIp()
+        // a Wi-Fi Direct group owner always has this address
+        val ip = if (direct()) "192.168.49.1" else localIp()
         if (ip == null || server == null) {
             qr.setImageDrawable(null)
             url.text = if (server == null) "Server not running"
@@ -141,9 +155,9 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
         if (requestCode != 1 || resultCode != RESULT_OK || uri == null) return
-        server?.share(Outgoing(uri = uri, name = nameOf(uri)))
-        addRow(uri, "Sent: ${nameOf(uri)}")
-        toast("Ready on sender page")
+        val name = nameOf(uri)
+        server?.share(Outgoing(uri = uri, name = name))
+        addFile(uri, contentResolver.getType(uri) ?: "*/*", name, "Sent")
     }
 
     private fun nameOf(uri: Uri): String =
@@ -186,61 +200,80 @@ class MainActivity : Activity() {
         android.app.AlertDialog.Builder(this)
             .setTitle("Wi-Fi details")
             .setView(form)
-            .setNeutralButton("Auto hotspot") { _, _ -> autoHotspot() }
+            .setNeutralButton("Permanent QR") { _, _ ->
+                getPreferences(MODE_PRIVATE).edit().putBoolean("manual", false).apply()
+                startDirect()
+                refresh()
+            }
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save") { _, _ ->
                 getPreferences(MODE_PRIVATE).edit()
                     .putString("ssid", name.text.toString())
                     .putString("pass", pass.text.toString())
+                    .putBoolean("manual", true)
                     .apply()
+                groupReady = false
+                channel?.let { p2p?.removeGroup(it, null) }
                 refresh()
             }
             .show()
     }
 
-    private fun autoHotspot() {
+    private fun direct() = !getPreferences(MODE_PRIVATE).getBoolean("manual", false)
+
+    // Generated once per install and reused, so both QR codes never change
+    private fun directWifi(): Pair<String, String> {
+        val p = getPreferences(MODE_PRIVATE)
+        p.getString("dName", null)?.let { return it to p.getString("dPass", "")!! }
+        val chars = ('a'..'z') + ('2'..'9')
+        val rnd = java.security.SecureRandom()
+        fun pick(n: Int) = String(CharArray(n) { chars[rnd.nextInt(chars.size)] })
+        val name = "DIRECT-qr-" + pick(6)
+        val pass = pick(12)
+        p.edit().putString("dName", name).putString("dPass", pass).apply()
+        return name to pass
+    }
+
+    private fun startDirect() {
         val needed = if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.NEARBY_WIFI_DEVICES)
             else arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-        if (checkSelfPermission(needed[0]) != PackageManager.PERMISSION_GRANTED)
+        if (checkSelfPermission(needed.last()) != PackageManager.PERMISSION_GRANTED &&
+            checkSelfPermission(needed.first()) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(needed, 2)
-        else startHotspot()
+        else createGroup()
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         if (code != 2) return
-        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startHotspot()
+        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) createGroup()
         else toast("Permission denied")
     }
 
-    @Suppress("DEPRECATION", "MissingPermission")
-    private fun startHotspot() {
-        if (hotspot != null) {
-            refresh()
-            return
+    @Suppress("MissingPermission")
+    private fun createGroup() {
+        val manager = p2p ?: return toast("Wi-Fi Direct not supported")
+        val ch = channel ?: manager.initialize(this, mainLooper, null).also { channel = it }
+        val (name, pass) = directWifi()
+        val config = WifiP2pConfig.Builder()
+            .setNetworkName(name)
+            .setPassphrase(pass)
+            .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
+            .build()
+        val create = {
+            manager.createGroup(ch, config, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    groupReady = true
+                    qr.postDelayed({ refresh() }, 1500)
+                }
+                override fun onFailure(reason: Int) =
+                    toast("Could not start: turn on Wi-Fi (and Location), turn off hotspot")
+            })
         }
-        val callback = object : WifiManager.LocalOnlyHotspotCallback() {
-            override fun onStarted(r: WifiManager.LocalOnlyHotspotReservation) {
-                hotspot = r
-                val (name, pass) = if (Build.VERSION.SDK_INT >= 30)
-                    r.softApConfiguration.let { it.ssid to it.passphrase }
-                else r.wifiConfiguration.let { it?.SSID to it?.preSharedKey }
-                getPreferences(MODE_PRIVATE).edit()
-                    .putString("ssid", name ?: "")
-                    .putString("pass", pass ?: "")
-                    .apply()
-                // the hotspot gets its IP a moment after starting
-                qr.postDelayed({ refresh() }, 1500)
-            }
-
-            override fun onStopped() { hotspot = null }
-
-            override fun onFailed(reason: Int) = toast("Hotspot failed: turn off system hotspot, then retry")
-        }
-        try {
-            getSystemService(WifiManager::class.java).startLocalOnlyHotspot(callback, null)
-        } catch (e: Exception) {
-            toast("Hotspot failed: turn on Location and Wi-Fi, turn off system hotspot")
-        }
+        // clear a group left over from an earlier run, then create ours
+        manager.removeGroup(ch, object : WifiP2pManager.ActionListener {
+            override fun onSuccess() { create() }
+            override fun onFailure(reason: Int) { create() }
+        })
     }
 
     private fun localIp(): String? =
@@ -260,41 +293,50 @@ class MainActivity : Activity() {
                 .setPrimaryClip(ClipData.newPlainText("QR Receiver", msg))
             toast("Text copied to clipboard")
         } else if (uri != null) {
-            addRow(uri, "Received: ${nameOf(uri)}")
-            toast("Saved to gallery")
+            addFile(uri, mime, nameOf(uri), "Received")
         }
     }
 
-    private fun addRow(uri: Uri, label: String) {
-        val thumb = ImageView(this)
-        try {
-            thumb.setImageBitmap(contentResolver.loadThumbnail(uri, android.util.Size(150, 150), null))
-        } catch (e: Exception) {
-            thumb.setImageResource(android.R.drawable.ic_menu_save)
+    private fun addFile(uri: Uri, mime: String, name: String, tag: String) {
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageResource(android.R.drawable.ic_menu_save)
+        }
+        val label = TextView(this).apply {
+            text = "$name\n$tag • Tap to open"
+            textSize = 15f
+            setPadding(24, 0, 0, 0)
         }
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 12, 0, 12)
-            addView(thumb, 150, 150)
-            addView(TextView(this@MainActivity).apply {
-                text = "$label\nTap to open"
-                setPadding(24, 0, 0, 0)
-            }, -1, -2)
+            setPadding(0, 16, 0, 16)
+            addView(thumb, 144, 144)
+            addView(label, LinearLayout.LayoutParams(0, -2, 1f))
             setOnClickListener {
                 try {
-                    startActivity(Intent(Intent.ACTION_VIEW)
-                        .setDataAndType(uri, contentResolver.getType(uri))
+                    startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime)
                         .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
                 } catch (e: Exception) {
-                    toast("No app can open this")
+                    toast("No app can open this file")
                 }
             }
         }
-        files.addView(row, 0)
+        files.addView(row, 0, LinearLayout.LayoutParams(-1, -2))
+        Thread {
+            val bmp = thumbnail(this, uri)
+            if (bmp != null) runOnUiThread { thumb.setImageBitmap(bmp) }
+        }.start()
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 }
+
+fun thumbnail(context: Context, uri: Uri): Bitmap? =
+    try {
+        context.contentResolver.loadThumbnail(uri, Size(160, 160), null)
+    } catch (e: Exception) {
+        null
+    }
 
 class Outgoing(val uri: Uri? = null, val name: String = "", val text: String? = null) {
     val id = System.currentTimeMillis()
@@ -307,10 +349,13 @@ class ReceiverServer(
 
     override fun serve(session: IHTTPSession): Response {
         val out = outgoing
+        val wanted = session.parameters["id"]?.firstOrNull()?.toLongOrNull()
+        val item = if (wanted == null) out else shared[wanted]
         if (session.uri == "/info") return text(Response.Status.OK,
             if (out == null) "" else "${out.id}\n${if (out.text != null) "text" else "file"}\n${out.name}")
-        if (session.uri == "/get" && out != null) return download(out)
-        if (session.uri == "/thumb" && out?.uri != null) return thumbnail(out.uri)
+        if (session.uri == "/get" && item != null)
+            return download(item, session.parameters.containsKey("view"))
+        if (session.uri == "/thumb" && item?.uri != null) return thumb(item.uri)
         if (session.uri != "/") return text(Response.Status.NOT_FOUND, "Not found")
         if (session.method == Method.GET)
             return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", PAGE)
@@ -337,29 +382,32 @@ class ReceiverServer(
 
     @Volatile private var outgoing: Outgoing? = null
 
-    fun share(item: Outgoing) { outgoing = item }
+    private val shared = java.util.concurrent.ConcurrentHashMap<Long, Outgoing>()
 
-    private fun download(out: Outgoing): Response {
+    fun share(item: Outgoing) {
+        shared[item.id] = item
+        outgoing = item
+    }
+
+    private fun thumb(uri: Uri): Response {
+        val bmp = thumbnail(context, uri) ?: return text(Response.Status.NOT_FOUND, "No thumbnail")
+        val bytes = java.io.ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 80, bytes)
+        return newFixedLengthResponse(Response.Status.OK, "image/jpeg",
+            bytes.toByteArray().inputStream(), bytes.size().toLong())
+    }
+
+    private fun download(out: Outgoing, view: Boolean): Response {
         out.text?.let { return text(Response.Status.OK, it) }
         return try {
             val resolver = context.contentResolver
             val type = resolver.getType(out.uri!!) ?: "application/octet-stream"
             newChunkedResponse(Response.Status.OK, type, resolver.openInputStream(out.uri)).apply {
-                addHeader("Content-Disposition", "attachment; filename*=UTF-8''" + Uri.encode(out.name))
+                addHeader("Content-Disposition", (if (view) "inline" else "attachment") + "; filename*=UTF-8''" + Uri.encode(out.name))
             }
         } catch (e: Exception) {
             text(Response.Status.INTERNAL_ERROR, "File no longer available")
         }
-    }
-
-    private fun thumbnail(uri: Uri): Response = try {
-        val bytes = java.io.ByteArrayOutputStream()
-        context.contentResolver.loadThumbnail(uri, android.util.Size(160, 160), null)
-            .compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bytes)
-        newFixedLengthResponse(Response.Status.OK, "image/jpeg",
-            bytes.toByteArray().inputStream(), bytes.size().toLong())
-    } catch (e: Exception) {
-        text(Response.Status.NOT_FOUND, "No thumbnail")
     }
 
     private fun videoMime(file: File): String? {
@@ -415,7 +463,10 @@ class ReceiverServer(
 body{background:#111;color:#eee;font-family:sans-serif;text-align:center;padding:24px;margin:0}
 button,label,#box,textarea{display:block;box-sizing:border-box;width:100%;margin:16px 0;padding:24px;border:0;border-radius:14px;font-size:20px}
 label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
-#box{border:2px dashed #555;min-height:80px}textarea{background:#222;color:#eee;min-height:120px}[hidden]{display:none!important}a{color:#3b82f6;font-size:18px}.th{width:64px;height:64px;object-fit:cover;vertical-align:middle;border-radius:8px}
+#box{border:2px dashed #555;min-height:80px}textarea{background:#222;color:#eee;min-height:120px}[hidden]{display:none!important}
+.row{display:flex;align-items:center;gap:12px;background:#222;border-radius:14px;padding:12px;margin:12px 0;color:#eee;text-decoration:none;text-align:left}
+.row>.th{width:56px;height:56px;flex:none;object-fit:cover;border-radius:8px;background:#333;display:flex;align-items:center;justify-content:center;font-size:28px;overflow:hidden}
+.row>span{min-width:0;word-break:break-word}.row small{display:block;color:#3b82f6;font-size:16px}
 </style></head><body>
 <label>Pick &amp; Send Photo / Video<input id="f" type="file" accept="image/*,video/*" hidden></label>
 <button id="p">Paste &amp; Send from Clipboard</button>
@@ -423,28 +474,44 @@ label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
 <textarea id="t" placeholder="Type or paste text"></textarea>
 <button id="st">Send Text</button>
 <p id="s"></p>
-<div id="in" hidden><h3>From receiver</h3>
-<textarea id="rt" readonly></textarea><button id="cp">Copy Text</button>
-<img id="th" class="th" alt=""> <a id="dl" href="/get"></a></div>
 <div id="sent"></div>
+<div id="in" hidden><h3>From receiver</h3>
+<textarea id="rt" readonly hidden></textarea><button id="cp" hidden>Copy Text</button>
+<div id="got"></div></div>
 <script>
 var f=document.getElementById('f'),s=document.getElementById('s'),box=document.getElementById('box');
 function send(data,field){
   if(!data)return;
-  var d=new FormData();d.append(field||'file',data,'upload');
+  var d=new FormData();d.append(field||'file',data,data.name||'upload');
   var x=new XMLHttpRequest();x.open('POST','/');
   x.upload.onprogress=function(e){if(e.lengthComputable)s.textContent='Sending '+Math.round(e.loaded*100/e.total)+'%';};
   x.onload=function(){s.textContent=x.status==200?'✅ Sent':'❌ '+x.responseText;
-    if(x.status==200&&field!=='text')addSent(data);};
+    if(x.status==200&&!field)sent(data);};
   x.onerror=function(){s.textContent='❌ Receiver not reachable';};
   s.textContent='Sending…';x.send(d);
 }
-function addSent(file){
-  var u=URL.createObjectURL(file),row=document.createElement('p'),
-    m=document.createElement(file.type.startsWith('video/')?'video':'img'),a=document.createElement('a');
-  m.className='th';m.muted=true;m.preload='metadata';m.src=m.tagName==='VIDEO'?u+'#t=0.1':u;
-  a.href=u;a.download=file.name||'image.png';a.textContent=' ⬇ '+a.download;
-  row.append(m,a);document.getElementById('sent').prepend(row);
+function row(box,th,name,hint){
+  var a=document.createElement('a'),i=document.createElement('span'),h=document.createElement('small');
+  a.className='row';a.target='_blank';th.className='th';i.textContent=name;h.textContent=hint;
+  i.appendChild(h);a.appendChild(th);a.appendChild(i);box.insertBefore(a,box.firstChild);
+  return {a:a,hint:h};
+}
+function icon(){var d=document.createElement('div');d.textContent='📄';return d;}
+function sent(file){
+  var u=URL.createObjectURL(file),video=file.type.indexOf('video/')===0;
+  var th=document.createElement(video?'video':'img');
+  if(video){th.muted=true;th.preload='metadata';th.src=u+'#t=0.1';}else th.src=u;
+  row(document.getElementById('sent'),th,file.name||'Pasted image','Tap to open').a.href=u;
+}
+function received(id,name){
+  var th=document.createElement('img');
+  th.onerror=function(){var d=icon();d.className='th';th.replaceWith(d);};
+  th.src='/thumb?id='+id;
+  var r=row(document.getElementById('got'),th,name,'Tap to download');
+  r.a.href='/get?id='+id;r.a.setAttribute('download',name);
+  r.a.onclick=function(){setTimeout(function(){
+    r.a.removeAttribute('download');r.a.href='/get?view=1&id='+id;
+    r.hint.textContent='Tap to open';r.a.onclick=null;},300);};
 }
 function sendText(v){if(v)send(new Blob([v],{type:'text/plain'}),'text');}
 var t=document.getElementById('t');
@@ -467,17 +534,15 @@ box.onpaste=function(e){
   var v=e.clipboardData.getData('text');
   if(v)sendText(v);else s.textContent='Nothing pasted';
 };
-var last='',rt=document.getElementById('rt'),cp=document.getElementById('cp'),dl=document.getElementById('dl');
+var last='',rt=document.getElementById('rt'),cp=document.getElementById('cp');
 cp.onclick=function(){rt.select();document.execCommand('copy');cp.textContent='Copied';};
 async function poll(){
   try{var a=(await (await fetch('/info',{cache:'no-store'})).text()).split('\n');
     if(a[0]&&a[0]!==last){
       var isText=a[1]==='text';
       if(isText){rt.value=await (await fetch('/get',{cache:'no-store'})).text();cp.textContent='Copy Text';}
-      else{dl.textContent='⬇ Download '+a[2];
-        var th=document.getElementById('th');th.hidden=false;
-        th.onerror=function(){th.hidden=true;};th.src='/thumb?'+a[0];}
-      rt.hidden=cp.hidden=!isText;dl.hidden=isText;if(isText)document.getElementById('th').hidden=true;
+      else received(a[0],a[2]);
+      if(isText)rt.hidden=cp.hidden=false;
       document.getElementById('in').hidden=false;last=a[0];
     }}catch(e){}
   setTimeout(poll,2000);
