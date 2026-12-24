@@ -11,11 +11,9 @@ import android.os.Build
 import android.provider.OpenableColumns
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.media.MediaMetadataRetriever
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -92,7 +90,7 @@ class MainActivity : Activity() {
 
         try {
             server = ReceiverServer(applicationContext) { uri, mime, msg -> runOnUiThread { show(uri, mime, msg) } }
-                .apply { start(30_000, false) }
+                .apply { start(120_000, false) }
         } catch (e: Exception) {
             toast("Server failed: ${e.message}")
         }
@@ -354,28 +352,26 @@ class ReceiverServer(
         if (session.uri == "/info") return text(Response.Status.OK,
             if (out == null) "" else "${out.id}\n${if (out.text != null) "text" else "file"}\n${out.name}")
         if (session.uri == "/get" && item != null)
-            return download(item, session.parameters.containsKey("view"))
+            return download(item, session.parameters.containsKey("view"), session.headers["range"])
         if (session.uri == "/thumb" && item?.uri != null) return thumb(item.uri)
+        if (session.uri == "/up" && session.method == Method.POST) return receive(session)
+        if (session.uri == "/offset") return text(Response.Status.OK,
+            have(session.parameters["key"]?.firstOrNull() ?: "").toString())
         if (session.uri != "/") return text(Response.Status.NOT_FOUND, "Not found")
         if (session.method == Method.GET)
             return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", PAGE)
         if (session.method != Method.POST) return text(Response.Status.BAD_REQUEST, "Bad request")
 
         val size = session.headers["content-length"]?.toLongOrNull() ?: 0
-        if (size > 500L * 1024 * 1024) return text(Response.Status.BAD_REQUEST, "File over 500 MB")
+        if (size > 10L * 1024 * 1024) return text(Response.Status.BAD_REQUEST, "Text too large")
+                .apply { closeConnection(true) }
 
         return try {
             val files = HashMap<String, String>()
             session.parseBody(files)
-            val msg = files["text"]
-            var reply = "Saved"
-            if (msg != null) {
-                // sent as a file part so non-English text stays UTF-8
-                onItem(null, "text/plain", File(msg).readText())
-            } else {
-                reply = save(File(files["file"] ?: error("Nothing received")))
-            }
-            text(Response.Status.OK, reply)
+            // sent as a file part so non-English text stays UTF-8
+            onItem(null, "text/plain", File(files["text"] ?: error("Nothing received")).readText())
+            text(Response.Status.OK, "Saved")
         } catch (e: Exception) {
             text(Response.Status.INTERNAL_ERROR, e.message ?: "Upload failed")
         }
@@ -398,12 +394,35 @@ class ReceiverServer(
             bytes.toByteArray().inputStream(), bytes.size().toLong())
     }
 
-    private fun download(out: Outgoing, view: Boolean): Response {
+    private fun download(out: Outgoing, view: Boolean, range: String?): Response {
         out.text?.let { return text(Response.Status.OK, it) }
         return try {
             val resolver = context.contentResolver
             val type = resolver.getType(out.uri!!) ?: "application/octet-stream"
-            newChunkedResponse(Response.Status.OK, type, resolver.openInputStream(out.uri)).apply {
+            val length = resolver.openAssetFileDescriptor(out.uri, "r")?.use { it.length } ?: -1L
+            val input = resolver.openInputStream(out.uri)
+            // "bytes=start-" or "bytes=start-end" is how a browser resumes
+            val match = range?.let { Regex("""bytes=(\d+)-(\d*)""").matchEntire(it) }
+            val start = match?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val end = minOf(match?.groupValues?.get(2)?.toLongOrNull() ?: (length - 1), length - 1)
+            val partial = match != null && length > 0 && start <= end
+            val response = if (partial) {
+                var skip = start
+                while (skip > 0) {
+                    val n = input!!.skip(skip)
+                    if (n <= 0) error("Cannot seek")
+                    skip -= n
+                }
+                newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, type, input, end - start + 1).apply {
+                    addHeader("Content-Range", "bytes $start-$end/$length")
+                }
+            } else if (length >= 0) newFixedLengthResponse(Response.Status.OK, type, input, length)
+                else newChunkedResponse(Response.Status.OK, type, input)
+            if (length >= 0) {
+                response.addHeader("Accept-Ranges", "bytes")
+                response.addHeader("ETag", "\"${out.id}\"")
+            }
+            response.apply {
                 addHeader("Content-Disposition", (if (view) "inline" else "attachment") + "; filename*=UTF-8''" + Uri.encode(out.name))
             }
         } catch (e: Exception) {
@@ -411,52 +430,108 @@ class ReceiverServer(
         }
     }
 
-    private fun videoMime(file: File): String? {
-        val r = MediaMetadataRetriever()
-        return try {
-            r.setDataSource(file.path)
-            if (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == null) null
-            else r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+    // Unfinished uploads survive dropped links and app restarts
+    private val partials = context.getSharedPreferences("partials", Context.MODE_PRIVATE)
+    private val owners = HashMap<String, Long>()
+
+    private fun partial(key: String): Pair<Uri, String>? =
+        partials.getString(key, null)?.split('\n')?.let { Uri.parse(it[0]) to it[1] }
+
+    // bytes already saved for this file, or -1 if there is nothing to resume
+    private fun length(uri: Uri): Long =
+        try {
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize } ?: -1L
         } catch (e: Exception) {
-            null
-        } finally {
-            r.release()
+            -1L
+        }
+
+    private fun have(key: String): Long = partial(key)?.let { maxOf(length(it.first), 0L) } ?: 0L
+
+    private fun fail(status: Response.Status, message: String) =
+        // unread body is left on the socket, so it can't be reused
+        text(status, message).apply { closeConnection(true) }
+
+    private fun receive(session: IHTTPSession): Response {
+        fun param(n: String) = session.parameters[n]?.firstOrNull() ?: ""
+        return try {
+            val key = param("key")
+            val size = param("size").toLongOrNull() ?: 0L
+            val offset = param("offset").toLongOrNull() ?: 0L
+            val body = session.headers["content-length"]?.toLongOrNull() ?: -1L
+            if (key.isEmpty() || size <= 0 || body != size - offset)
+                return fail(Response.Status.BAD_REQUEST, "Bad upload")
+
+            val types = android.webkit.MimeTypeMap.getSingleton()
+            val original = param("name").replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), "_")
+            // the extension is more reliable than the browser's type
+            val mime = types.getMimeTypeFromExtension(original.substringAfterLast('.', "").lowercase())
+                ?: param("type").ifEmpty { "application/octet-stream" }
+            val free = android.os.StatFs(android.os.Environment.getExternalStorageDirectory().path).availableBytes
+            if (body > free - 100L * 1024 * 1024)
+                return fail(Response.Status.BAD_REQUEST, "Not enough storage on receiver")
+
+            val resolver = context.contentResolver
+            val me = System.nanoTime()
+            // taking ownership stops an older, stalled request from writing to the same file
+            val (uri, name) = synchronized(owners) {
+                owners[key] = me
+                var found = partial(key)
+                if (found != null && length(found.first) !in 0..size) {
+                    resolver.delete(found.first, null, null)
+                    found = null
+                }
+                val saved = found?.let { length(it.first) } ?: 0L
+                if (saved != offset) return fail(Response.Status.CONFLICT, "Retrying")
+                found ?: create(mime, original).also {
+                    partials.edit().putString(key, "${it.first}\n${it.second}").apply()
+                }
+            }
+
+            resolver.openOutputStream(uri, "wa")!!.use { out ->
+                val buffer = ByteArray(256 * 1024)
+                var left = body
+                while (left > 0) {
+                    val n = session.inputStream.read(buffer, 0, minOf(left, buffer.size.toLong()).toInt())
+                    if (n < 0) error("Connection lost")
+                    synchronized(owners) {
+                        if (owners[key] != me) error("Replaced by a newer upload")
+                        out.write(buffer, 0, n)
+                    }
+                    left -= n
+                }
+            }
+            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
+            partials.edit().remove(key).apply()
+            onItem(uri, mime, null)
+            // lets the sender page fetch the thumbnail and the file back by id
+            val item = Outgoing(uri = uri, name = name)
+            shared[item.id] = item
+            text(Response.Status.OK, "${item.id}\n$name")
+        } catch (e: Exception) {
+            // the partial file is kept so the sender can continue from here
+            fail(Response.Status.INTERNAL_ERROR, e.message ?: "Upload failed")
         }
     }
 
-    private fun save(file: File): String {
-        val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, info)
-        val mime = info.outMimeType ?: videoMime(file) ?: error("Not an image or video")
-        val isVideo = mime.startsWith("video/")
-        val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
-            ?: if (isVideo) "mp4" else "jpg"
-        val folder = if (isVideo) "Movies/QRReceiver" else "Pictures/QRReceiver"
-        val target = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-
-        val name = "qr_${System.currentTimeMillis()}.$ext"
+    private fun create(mime: String, original: String): Pair<Uri, String> {
+        val (folder, target) = when (mime.substringBefore('/')) {
+            "image" -> "Pictures" to MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            "video" -> "Movies" to MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            "audio" -> "Music" to MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            else -> "Download" to MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        }
+        val name = original.ifEmpty {
+            val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "bin"
+            "qr_${System.currentTimeMillis()}.$ext"
+        }
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-            put(MediaStore.Images.Media.MIME_TYPE, mime)
-            put(MediaStore.Images.Media.RELATIVE_PATH, folder)
-            put(MediaStore.Images.Media.IS_PENDING, 1)
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "$folder/QRReceiver")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
-        val resolver = context.contentResolver
-        val uri = resolver.insert(target, values)
-            ?: error("Gallery insert failed")
-        try {
-            resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }, null, null)
-        } catch (e: Exception) {
-            resolver.delete(uri, null, null)
-            throw e
-        }
-        onItem(uri, mime, null)
-        // lets the sender page fetch the thumbnail and the file back by id
-        val item = Outgoing(uri = uri, name = name)
-        shared[item.id] = item
-        return "${item.id}\n$name"
+        val uri = context.contentResolver.insert(target, values) ?: error("Gallery insert failed")
+        return uri to name
     }
 
     private fun text(status: Response.Status, body: String) =
@@ -474,7 +549,7 @@ label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
 .row>.th{width:56px;height:56px;flex:none;object-fit:cover;border-radius:8px;background:#333;display:flex;align-items:center;justify-content:center;font-size:28px;overflow:hidden}
 .row>span{min-width:0;word-break:break-word}.row small{display:inline-block;margin-top:8px;padding:8px 14px;border-radius:8px;background:#3b82f6;color:#fff;font-size:16px}
 </style></head><body>
-<label>Pick &amp; Send Photo / Video<input id="f" type="file" accept="image/*,video/*" hidden></label>
+<label>Pick &amp; Send File<input id="f" type="file" hidden></label>
 <button id="p">Paste &amp; Send from Clipboard</button>
 <div id="box" contenteditable="true" hidden></div>
 <textarea id="t" placeholder="Type or paste text"></textarea>
@@ -486,16 +561,50 @@ label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
 <div id="got"></div></div>
 <script>
 var f=document.getElementById('f'),s=document.getElementById('s'),box=document.getElementById('box');
+var job=0,current;
+function post(url,body,progress,done){
+  var x=new XMLHttpRequest(),timer;
+  function watch(){clearTimeout(timer);timer=setTimeout(function(){x.abort();},30000);}
+  x.open('POST',url);
+  x.upload.onprogress=function(e){watch();if(progress)progress(e.loaded);};
+  x.onloadend=function(){clearTimeout(timer);done(x.status,x.responseText);};
+  watch();x.send(body);
+  return x;
+}
 function send(data,field){
   if(!data)return;
-  var d=new FormData();d.append(field||'file',data,data.name||'upload');
-  var x=new XMLHttpRequest();x.open('POST','/');
-  x.upload.onprogress=function(e){if(e.lengthComputable)s.textContent='Sending '+Math.round(e.loaded*100/e.total)+'%';};
-  x.onload=function(){s.textContent=x.status==200?'✅ Sent':'❌ '+x.responseText;
-    if(x.status==200&&!field){var a=x.responseText.split('\n');received(a[0],a[1],'sent');}};
-  x.onerror=function(){s.textContent='❌ Receiver not reachable';};
-  s.textContent='Sending…';x.send(d);
+  if(field){
+    var d=new FormData();d.append(field,data,'upload');s.textContent='Sending…';
+    post('/',d,null,function(code,r){s.textContent=code==200?'✅ Sent':'❌ '+(r||'Receiver not reachable');});
+    return;
+  }
+  var me=++job;if(current)current.abort();
+  // the same file picked again gets the same key, so it continues where it stopped
+  var key=data.name&&data.lastModified?[data.name,data.size,data.lastModified].join('|'):'p'+Date.now()+Math.random();
+  function retry(){if(me!==job)return;s.textContent='Connection lost, resuming…';setTimeout(start,3000);}
+  async function start(){
+    if(me!==job)return;
+    var offset,stop=new AbortController(),timer=setTimeout(function(){stop.abort();},10000);
+    try{var res=await fetch('/offset?key='+encodeURIComponent(key),{cache:'no-store',signal:stop.signal});
+      if(!res.ok)return retry();offset=Number(await res.text());}
+    catch(e){return retry();}
+    finally{clearTimeout(timer);}
+    if(me!==job)return;
+    if(offset>data.size)offset=0;
+    var url='/up?key='+encodeURIComponent(key)+'&name='+encodeURIComponent(data.name||'')+
+      '&type='+encodeURIComponent(data.type||'')+'&size='+data.size+'&offset='+offset;
+    current=post(url,data.slice(offset),function(n){
+      s.textContent='Sending '+Math.floor((offset+n)*100/data.size)+'%';
+    },function(code,r){
+      if(me!==job)return;
+      if(code==200){var a=r.split('\n');received(a[0],a[1],'sent');s.textContent='✅ Sent';}
+      else if(code==400)s.textContent='❌ '+r;
+      else retry();
+    });
+  }
+  s.textContent='Sending…';start();
 }
+function sendText(v){if(v)send(new Blob([v],{type:'text/plain'}),'text');}
 function row(box,th,name,hint){
   var a=document.createElement('a'),i=document.createElement('span'),h=document.createElement('small');
   a.className='row';a.target='_blank';th.className='th';i.textContent=name;h.textContent=hint;
@@ -513,7 +622,6 @@ function received(id,name,list){
     r.a.removeAttribute('download');r.a.href='/get?view=1&id='+id;
     r.hint.textContent='Tap to open';r.a.onclick=null;},300);};
 }
-function sendText(v){if(v)send(new Blob([v],{type:'text/plain'}),'text');}
 var t=document.getElementById('t');
 document.getElementById('st').onclick=function(){sendText(t.value);};
 f.onchange=function(){send(f.files[0]);f.value='';};
