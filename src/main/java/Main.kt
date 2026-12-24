@@ -1,6 +1,9 @@
 package com.qr.receiver
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.media.MediaMetadataRetriever
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -24,6 +27,8 @@ class MainActivity : Activity() {
     private lateinit var qr: ImageView
     private lateinit var url: TextView
     private lateinit var preview: ImageView
+    private lateinit var video: VideoView
+    private lateinit var note: TextView
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -36,6 +41,11 @@ class MainActivity : Activity() {
             setPadding(0, 24, 0, 24)
         }
         preview = ImageView(this).apply { adjustViewBounds = true }
+        video = VideoView(this).apply {
+            visibility = android.view.View.GONE
+            setOnClickListener { start() }
+        }
+        note = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -43,11 +53,13 @@ class MainActivity : Activity() {
             addView(qr, 600, 600)
             addView(url, -1, -2)
             addView(preview, -1, -2)
+            addView(video, -1, 700)
+            addView(note, -1, -2)
         }
         setContentView(ScrollView(this).apply { addView(box) })
 
         try {
-            server = ReceiverServer(applicationContext) { uri -> runOnUiThread { show(uri) } }
+            server = ReceiverServer(applicationContext) { uri, mime, msg -> runOnUiThread { show(uri, mime, msg) } }
                 .apply { start(30_000, false) }
         } catch (e: Exception) {
             toast("Server failed: ${e.message}")
@@ -92,9 +104,28 @@ class MainActivity : Activity() {
             .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }
             ?.hostAddress
 
-    private fun show(uri: Uri) {
-        preview.setImageURI(uri)
-        toast("Saved to Pictures/QRReceiver")
+    private fun show(uri: Uri?, mime: String, msg: String?) {
+        video.stopPlayback()
+        video.visibility = android.view.View.GONE
+        preview.setImageDrawable(null)
+        note.text = msg ?: ""
+        when {
+            msg != null -> {
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("QR Receiver", msg))
+                toast("Text copied to clipboard")
+            }
+            mime.startsWith("video/") -> {
+                video.visibility = android.view.View.VISIBLE
+                video.setVideoURI(uri)
+                video.start()
+                toast("Saved to Movies/QRReceiver")
+            }
+            else -> {
+                preview.setImageURI(uri)
+                toast("Saved to Pictures/QRReceiver")
+            }
+        }
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
@@ -102,7 +133,7 @@ class MainActivity : Activity() {
 
 class ReceiverServer(
     private val context: Context,
-    private val onImage: (Uri) -> Unit
+    private val onItem: (Uri?, String, String?) -> Unit
 ) : NanoHTTPD(8080) {
 
     override fun serve(session: IHTTPSession): Response {
@@ -112,33 +143,56 @@ class ReceiverServer(
         if (session.method != Method.POST) return text(Response.Status.BAD_REQUEST, "Bad request")
 
         val size = session.headers["content-length"]?.toLongOrNull() ?: 0
-        if (size > 25L * 1024 * 1024) return text(Response.Status.BAD_REQUEST, "Image over 25 MB")
+        if (size > 500L * 1024 * 1024) return text(Response.Status.BAD_REQUEST, "File over 500 MB")
 
         return try {
             val files = HashMap<String, String>()
             session.parseBody(files)
-            val temp = File(files["image"] ?: error("No image"))
-            onImage(save(temp))
+            val msg = files["text"]
+            if (msg != null) {
+                // sent as a file part so non-English text stays UTF-8
+                onItem(null, "text/plain", File(msg).readText())
+            } else {
+                save(File(files["file"] ?: error("Nothing received")))
+            }
             text(Response.Status.OK, "Saved")
         } catch (e: Exception) {
             text(Response.Status.INTERNAL_ERROR, e.message ?: "Upload failed")
         }
     }
 
-    private fun save(file: File): Uri {
+    private fun videoMime(file: File): String? {
+        val r = MediaMetadataRetriever()
+        return try {
+            r.setDataSource(file.path)
+            if (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == null) null
+            else r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_MIMETYPE)
+        } catch (e: Exception) {
+            null
+        } finally {
+            r.release()
+        }
+    }
+
+    private fun save(file: File) {
         val info = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(file.path, info)
-        val mime = info.outMimeType ?: error("Not an image")
-        val ext = mime.substringAfter('/').replace("jpeg", "jpg")
+        val mime = info.outMimeType ?: videoMime(file) ?: error("Not an image or video")
+        val isVideo = mime.startsWith("video/")
+        val ext = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+            ?: if (isVideo) "mp4" else "jpg"
+        val folder = if (isVideo) "Movies/QRReceiver" else "Pictures/QRReceiver"
+        val target = if (isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
 
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, "shot_${System.currentTimeMillis()}.$ext")
+            put(MediaStore.Images.Media.DISPLAY_NAME, "qr_${System.currentTimeMillis()}.$ext")
             put(MediaStore.Images.Media.MIME_TYPE, mime)
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/QRReceiver")
+            put(MediaStore.Images.Media.RELATIVE_PATH, folder)
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
         val resolver = context.contentResolver
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        val uri = resolver.insert(target, values)
             ?: error("Gallery insert failed")
         try {
             resolver.openOutputStream(uri)!!.use { out -> file.inputStream().use { it.copyTo(out) } }
@@ -147,7 +201,7 @@ class ReceiverServer(
             resolver.delete(uri, null, null)
             throw e
         }
-        return uri
+        onItem(uri, mime, null)
     }
 
     private fun text(status: Response.Status, body: String) =
@@ -156,40 +210,49 @@ class ReceiverServer(
     private companion object {
         const val PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Send Screenshot</title><style>
+<title>Send to phone</title><style>
 body{background:#111;color:#eee;font-family:sans-serif;text-align:center;padding:24px;margin:0}
-button,label,#box{display:block;box-sizing:border-box;width:100%;margin:16px 0;padding:24px;border:0;border-radius:14px;font-size:20px}
+button,label,#box,textarea{display:block;box-sizing:border-box;width:100%;margin:16px 0;padding:24px;border:0;border-radius:14px;font-size:20px}
 label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
-#box{border:2px dashed #555;min-height:80px}#box[hidden]{display:none}
+#box{border:2px dashed #555;min-height:80px}textarea{background:#222;color:#eee;min-height:120px}#box[hidden]{display:none}
 </style></head><body>
-<label>Pick &amp; Send Screenshot<input id="f" type="file" accept="image/*" hidden></label>
+<label>Pick &amp; Send Photo / Video<input id="f" type="file" accept="image/*,video/*" hidden></label>
 <button id="p">Paste &amp; Send from Clipboard</button>
 <div id="box" contenteditable="true" hidden></div>
+<textarea id="t" placeholder="Type or paste text"></textarea>
+<button id="st">Send Text</button>
 <p id="s"></p>
 <script>
 var f=document.getElementById('f'),s=document.getElementById('s'),box=document.getElementById('box');
-async function send(file){
-  if(!file)return;
-  s.textContent='Sending…';
-  var d=new FormData();d.append('image',file,'shot');
-  try{var r=await fetch('/',{method:'POST',body:d});
-    s.textContent=r.ok?'✅ Sent':'❌ '+await r.text();}
-  catch(e){s.textContent='❌ Receiver not reachable';}
+function send(data,field){
+  if(!data)return;
+  var d=new FormData();d.append(field||'file',data,'upload');
+  var x=new XMLHttpRequest();x.open('POST','/');
+  x.upload.onprogress=function(e){if(e.lengthComputable)s.textContent='Sending '+Math.round(e.loaded*100/e.total)+'%';};
+  x.onload=function(){s.textContent=x.status==200?'✅ Sent':'❌ '+x.responseText;};
+  x.onerror=function(){s.textContent='❌ Receiver not reachable';};
+  s.textContent='Sending…';x.send(d);
 }
+function sendText(v){if(v)send(new Blob([v],{type:'text/plain'}),'text');}
+var t=document.getElementById('t');
+document.getElementById('st').onclick=function(){sendText(t.value);};
 f.onchange=function(){send(f.files[0]);f.value='';};
 function manual(){box.hidden=false;box.focus();s.textContent='Long-press the box and tap Paste';}
 document.getElementById('p').onclick=async function(){
   if(!navigator.clipboard||!navigator.clipboard.read)return manual();
   try{for(var item of await navigator.clipboard.read()){
-    var t=item.types.find(function(x){return x.startsWith('image/')});
-    if(t)return send(await item.getType(t));}
-    s.textContent='No image in clipboard';}
+    var k=item.types.find(function(x){return x.startsWith('image/')});
+    if(k)return send(await item.getType(k));
+    if(item.types.includes('text/plain'))return sendText(await (await item.getType('text/plain')).text());}
+    s.textContent='Clipboard is empty';}
   catch(e){manual();}
 };
 box.onpaste=function(e){
   e.preventDefault();
   var i=Array.from(e.clipboardData.items).find(function(x){return x.type.startsWith('image/')});
-  if(i)send(i.getAsFile());else s.textContent='No image pasted';
+  if(i)return send(i.getAsFile());
+  var v=e.clipboardData.getData('text');
+  if(v)sendText(v);else s.textContent='Nothing pasted';
 };
 </script></body></html>"""
     }
