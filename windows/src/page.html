@@ -1,0 +1,173 @@
+<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Send to PC</title><style>
+body{background:#111;color:#eee;font-family:sans-serif;text-align:center;padding:24px;margin:0}
+button,label,#box,textarea{display:block;box-sizing:border-box;width:100%;margin:16px 0;padding:24px;border:0;border-radius:14px;font-size:20px}
+label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
+#box{border:2px dashed #555;min-height:80px}textarea{background:#222;color:#eee;min-height:120px}[hidden]{display:none!important}
+.row{display:flex;align-items:center;gap:12px;background:#222;border-radius:14px;padding:12px;margin:12px 0;color:#eee;text-decoration:none;text-align:left}
+.row>.th{width:56px;height:56px;flex:none;object-fit:cover;border-radius:8px;background:#333;display:flex;align-items:center;justify-content:center;font-size:28px;overflow:hidden}
+.row>span{min-width:0;word-break:break-word}.row small{display:inline-block;margin-top:8px;padding:8px 14px;border-radius:8px;background:#3b82f6;color:#fff;font-size:16px}
+#sent:not(:empty)::before{content:"Sent files";display:block;font-weight:bold;font-size:19px;margin-top:20px}
+</style></head><body>
+<label>Pick &amp; Send Files<input id="f" type="file" multiple hidden></label>
+<label>Zip &amp; Send Files<input id="z" type="file" multiple hidden></label>
+<button id="p">Paste &amp; Send from Clipboard</button>
+<div id="box" contenteditable="true" hidden></div>
+<textarea id="t" placeholder="Type or paste text"></textarea>
+<button id="st">Send Text</button>
+<p id="s"></p>
+<button id="ca">Clear All</button>
+<div id="sent"></div>
+<div id="in" hidden><h3>Received from receiver</h3>
+<textarea id="rt" readonly hidden></textarea><button id="cp" hidden>Copy Text</button>
+<div id="got"></div></div>
+<script>
+var f=document.getElementById('f'),s=document.getElementById('s'),box=document.getElementById('box');
+var queue=[],busy=false;
+function next(){if(!busy&&queue.length){busy=true;upload(queue.shift());}}
+function post(url,body,progress,done){
+  var x=new XMLHttpRequest(),timer;
+  function watch(){clearTimeout(timer);timer=setTimeout(function(){x.abort();},30000);}
+  x.open('POST',url);
+  x.upload.onprogress=function(e){watch();if(progress)progress(e.loaded);};
+  x.onloadend=function(){clearTimeout(timer);done(x.status,x.responseText);};
+  watch();x.send(body);
+  return x;
+}
+function send(data,field){
+  if(!data)return;
+  if(field){
+    var d=new FormData();d.append(field,data,'upload');s.textContent='Sending…';
+    post('/',d,null,function(code,r){s.textContent=code==200?'✅ Sent':'❌ '+(r||'Receiver not reachable');});
+    return;
+  }
+  queue.push(data);next();
+}
+function upload(data){
+  // the same file picked again gets the same key, so it continues where it stopped
+  var key=data.name&&data.lastModified?[data.name,data.size,data.lastModified].join('|'):'p'+Date.now()+Math.random();
+  function retry(){s.textContent='Connection lost, resuming…';setTimeout(start,3000);}
+  async function start(){
+    var offset,stop=new AbortController(),timer=setTimeout(function(){stop.abort();},10000);
+    try{var res=await fetch('/offset?key='+encodeURIComponent(key),{cache:'no-store',signal:stop.signal});
+      if(!res.ok)return retry();offset=Number(await res.text());}
+    catch(e){return retry();}
+    finally{clearTimeout(timer);}
+    if(offset>data.size)offset=0;
+    var url='/up?key='+encodeURIComponent(key)+'&name='+encodeURIComponent(data.name||'')+
+      '&type='+encodeURIComponent(data.type||'')+'&size='+data.size+'&offset='+offset;
+    post(url,data.slice(offset),function(n){
+      s.textContent='Sending '+Math.floor((offset+n)*100/data.size)+'%'+(queue.length?' ('+queue.length+' more)':'');
+    },function(code,r){
+      if(code==200){var a=r.split('\n');received(a[0],a[1],'sent');s.textContent='✅ Sent';}
+      else if(code==400){s.textContent='❌ '+r;row(document.getElementById('sent'),icon(),data.name||'File','❌ '+r);}
+      else return retry();
+      busy=false;next();
+    });
+  }
+  s.textContent='Sending…';start();
+}
+function sendText(v){if(v)send(new Blob([v],{type:'text/plain'}),'text');}
+function row(box,th,name,hint){
+  var a=document.createElement('a'),i=document.createElement('span'),h=document.createElement('small');
+  a.className='row';a.target='_blank';th.className='th';i.textContent=name;h.textContent=hint;
+  i.appendChild(h);a.appendChild(th);a.appendChild(i);box.insertBefore(a,box.firstChild);
+  return {a:a,hint:h};
+}
+function icon(){var d=document.createElement('div');d.textContent='📄';return d;}
+function received(id,name,list){
+  var th=document.createElement('img');
+  th.onerror=function(){var d=icon();d.className='th';th.replaceWith(d);};
+  th.src='/thumb?id='+id;
+  var r=row(document.getElementById(list),th,name,list==='got'?'⬇ Tap to download':'✅ Sent');
+  if(list!=='got')return;
+  r.a.href='/get?id='+id;r.a.setAttribute('download',name);
+  r.a.onclick=function(){setTimeout(function(){
+    r.hint.textContent='✅ Downloaded';},300);};
+}
+var t=document.getElementById('t');
+function wipe(){
+  ['sent','got'].forEach(function(n){document.getElementById(n).textContent='';});
+  ['in','rt','cp'].forEach(function(n){document.getElementById(n).hidden=true;});
+  document.getElementById('rt').value='';t.value='';s.textContent='';
+}
+document.getElementById('ca').onclick=function(){
+  if(!confirm('Clear all items on this device? Downloaded files are kept.'))return;
+  wipe();
+};
+// Store-only ZIP built in the browser: the Blob points at the files, so nothing is copied into memory
+var crcTable=[];
+for(var n=0;n<256;n++){var c=n;for(var k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;crcTable[n]=c>>>0;}
+async function crc32(file){
+  var c=0xFFFFFFFF;
+  for(var at=0;at<file.size;at+=4194304){
+    var b=new Uint8Array(await file.slice(at,at+4194304).arrayBuffer());
+    for(var i=0;i<b.length;i++)c=crcTable[(c^b[i])&255]^(c>>>8);
+  }
+  return (c^0xFFFFFFFF)>>>0;
+}
+function bytes(list){
+  var a=[];list.forEach(function(p){for(var i=0;i<p[1];i++)a.push(Math.floor(p[0]/Math.pow(256,i))%256);});
+  return new Uint8Array(a);
+}
+async function zip(files){
+  var parts=[],dir=[],offset=0,dirSize=0,used={},stamp=0;
+  var total=files.reduce(function(t,f){return t+f.size;},0);
+  if(total>4000000000||files.length>65000)throw new Error('Too large to zip (4 GB limit)');
+  for(var i=0;i<files.length;i++){
+    var f=files[i],name=f.name;
+    while(used[name])name=i+'_'+name;
+    used[name]=1;stamp=Math.max(stamp,f.lastModified);
+    s.textContent='Zipping '+(i+1)+' of '+files.length+'…';
+    var nb=new TextEncoder().encode(name),crc=await crc32(f);
+    var common=[[20,2],[0x800,2],[0,2],[0,2],[33,2],[crc,4],[f.size,4],[f.size,4],[nb.length,2],[0,2]];
+    var head=bytes([[0x04034b50,4]].concat(common));
+    var entry=bytes([[0x02014b50,4],[20,2]].concat(common,[[0,2],[0,2],[0,2],[0,4],[offset,4]]));
+    parts.push(head,nb,f);dir.push(entry,nb);
+    offset+=head.length+nb.length+f.size;dirSize+=entry.length+nb.length;
+  }
+  var end=bytes([[0x06054b50,4],[0,2],[0,2],[files.length,2],[files.length,2],[dirSize,4],[offset,4],[0,2]]);
+  return new File(parts.concat(dir,[end]),'files_'+files.length+'.zip',{type:'application/zip',lastModified:stamp});
+}
+var z=document.getElementById('z');
+z.onchange=async function(){
+  var picked=Array.from(z.files);z.value='';
+  if(!picked.length)return;
+  try{send(await zip(picked));}catch(e){s.textContent='❌ '+e.message;}
+};
+document.getElementById('st').onclick=function(){sendText(t.value);};
+f.onchange=function(){Array.from(f.files).forEach(function(x){send(x);});f.value='';};
+function manual(){box.hidden=false;box.focus();s.textContent='Long-press the box and tap Paste';}
+document.getElementById('p').onclick=async function(){
+  if(!navigator.clipboard||!navigator.clipboard.read)return manual();
+  try{for(var item of await navigator.clipboard.read()){
+    var k=item.types.find(function(x){return x.startsWith('image/')});
+    if(k)return send(await item.getType(k));
+    if(item.types.includes('text/plain'))return sendText(await (await item.getType('text/plain')).text());}
+    s.textContent='Clipboard is empty';}
+  catch(e){manual();}
+};
+box.onpaste=function(e){
+  e.preventDefault();
+  var i=Array.from(e.clipboardData.items).find(function(x){return x.type.startsWith('image/')});
+  if(i)return send(i.getAsFile());
+  var v=e.clipboardData.getData('text');
+  if(v)sendText(v);else s.textContent='Nothing pasted';
+};
+var last='',rt=document.getElementById('rt'),cp=document.getElementById('cp');
+cp.onclick=function(){rt.select();document.execCommand('copy');cp.textContent='Copied';};
+async function poll(){
+  var wait=2000;
+  try{var a=(await (await fetch('/info?after='+(last||0),{cache:'no-store'})).text()).split('\n');
+    if(a[0]&&a[0]!==last){
+      var isText=a[1]==='text';wait=200;
+      if(isText){rt.value=await (await fetch('/get?id='+a[0],{cache:'no-store'})).text();cp.textContent='Copy Text';}
+      else received(a[0],a[2],'got');
+      if(isText)rt.hidden=cp.hidden=false;
+      document.getElementById('in').hidden=false;last=a[0];
+    }}catch(e){}
+  setTimeout(poll,wait);
+}
+poll();
+</script></body></html>
