@@ -19,6 +19,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.*
 import com.google.zxing.BarcodeFormat
@@ -35,13 +36,20 @@ class MainActivity : Activity() {
     private lateinit var preview: ImageView
     private lateinit var video: VideoView
     private lateinit var note: TextView
-    private var showWifi = false
+    private lateinit var wifiQr: ImageView
+    private lateinit var wifiLabel: TextView
     private var hotspot: WifiManager.LocalOnlyHotspotReservation? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         qr = ImageView(this)
+        wifiQr = ImageView(this)
+        wifiLabel = TextView(this).apply {
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, 16)
+        }
         url = TextView(this).apply {
             textSize = 18f
             gravity = Gravity.CENTER
@@ -50,7 +58,7 @@ class MainActivity : Activity() {
         }
         preview = ImageView(this).apply { adjustViewBounds = true }
         video = VideoView(this).apply {
-            visibility = android.view.View.GONE
+            visibility = View.GONE
             setOnClickListener { start() }
         }
         note = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
@@ -58,14 +66,11 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(48, 48, 48, 48)
-            addView(qr, 600, 600)
+            addView(wifiLabel, -1, -2)
+            addView(wifiQr, 450, 450)
+            addView(View(this@MainActivity), -1, 120) // gap so a camera reads one code at a time
             addView(url, -1, -2)
-            addView(Button(this@MainActivity).apply {
-                text = "Switch: Wi-Fi QR / Link QR"
-                setOnClickListener {
-                    if (wifi().first.isEmpty()) editWifi() else { showWifi = !showWifi; refresh() }
-                }
-            }, -1, -2)
+            addView(qr, 450, 450)
             addView(Button(this@MainActivity).apply {
                 text = "Set Wi-Fi / Hotspot details"
                 setOnClickListener { editWifi() }
@@ -108,24 +113,33 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        val (name, pass) = wifi()
+        if (name.isEmpty()) {
+            wifiLabel.text = "1. Wi-Fi QR: set details below"
+            wifiQr.visibility = View.GONE
+        } else {
+            wifiLabel.text = "1. Scan to join $name"
+            wifiQr.visibility = View.VISIBLE
+            val type = if (pass.isEmpty()) "nopass" else "WPA"
+            draw(wifiQr, "WIFI:T:$type;S:${esc(name)};P:${esc(pass)};;")
+        }
+        url.setOnClickListener { refresh() }
         val ip = localIp()
         if (ip == null || server == null) {
             qr.setImageDrawable(null)
             url.text = if (server == null) "Server not running"
                 else "Connect Wi-Fi or turn on Hotspot, then tap here"
-            url.setOnClickListener { refresh() }
             return
         }
         val link = "http://$ip:8080"
-        url.text = link
-        url.setOnClickListener { refresh() }
-        if (!showWifi) draw(link)
-        else {
-            val (name, pass) = wifi()
-            val type = if (pass.isEmpty()) "nopass" else "WPA"
-            draw("WIFI:T:$type;S:${esc(name)};P:${esc(pass)};;")
-            url.text = "Step 1: scan to join $name\nStep 2: switch to Link QR"
-        }
+        url.text = "2. Then scan to open\n$link"
+        draw(qr, link)
+    }
+
+    private fun draw(target: ImageView, data: String) {
+        val m = QRCodeWriter().encode(data, BarcodeFormat.QR_CODE, 450, 450)
+        val px = IntArray(450 * 450) { if (m[it % 450, it / 450]) Color.BLACK else Color.WHITE }
+        target.setImageBitmap(Bitmap.createBitmap(px, 450, 450, Bitmap.Config.RGB_565))
     }
 
     @Deprecated("Deprecated in Java")
@@ -184,7 +198,6 @@ class MainActivity : Activity() {
                     .putString("ssid", name.text.toString())
                     .putString("pass", pass.text.toString())
                     .apply()
-                showWifi = name.text.isNotEmpty()
                 refresh()
             }
             .show()
@@ -207,7 +220,6 @@ class MainActivity : Activity() {
     @Suppress("DEPRECATION", "MissingPermission")
     private fun startHotspot() {
         if (hotspot != null) {
-            showWifi = true
             refresh()
             return
         }
@@ -221,7 +233,6 @@ class MainActivity : Activity() {
                     .putString("ssid", name ?: "")
                     .putString("pass", pass ?: "")
                     .apply()
-                showWifi = true
                 // the hotspot gets its IP a moment after starting
                 qr.postDelayed({ refresh() }, 1500)
             }
@@ -249,7 +260,7 @@ class MainActivity : Activity() {
 
     private fun show(uri: Uri?, mime: String, msg: String?) {
         video.stopPlayback()
-        video.visibility = android.view.View.GONE
+        video.visibility = View.GONE
         preview.setImageDrawable(null)
         note.text = msg ?: ""
         when {
@@ -259,7 +270,7 @@ class MainActivity : Activity() {
                 toast("Text copied to clipboard")
             }
             mime.startsWith("video/") -> {
-                video.visibility = android.view.View.VISIBLE
+                video.visibility = View.VISIBLE
                 video.setVideoURI(uri)
                 video.start()
                 toast("Saved to Movies/QRReceiver")
