@@ -29,6 +29,7 @@ class MainActivity : Activity() {
     private lateinit var preview: ImageView
     private lateinit var video: VideoView
     private lateinit var note: TextView
+    private var showWifi = false
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -52,6 +53,16 @@ class MainActivity : Activity() {
             setPadding(48, 48, 48, 48)
             addView(qr, 600, 600)
             addView(url, -1, -2)
+            addView(Button(this@MainActivity).apply {
+                text = "Switch: Wi-Fi QR / Link QR"
+                setOnClickListener {
+                    if (wifi().first.isEmpty()) editWifi() else { showWifi = !showWifi; refresh() }
+                }
+            }, -1, -2)
+            addView(Button(this@MainActivity).apply {
+                text = "Set Wi-Fi / Hotspot details"
+                setOnClickListener { editWifi() }
+            }, -1, -2)
             addView(preview, -1, -2)
             addView(video, -1, 700)
             addView(note, -1, -2)
@@ -89,9 +100,50 @@ class MainActivity : Activity() {
         val link = "http://$ip:8080"
         url.text = link
         url.setOnClickListener { refresh() }
-        val m = QRCodeWriter().encode(link, BarcodeFormat.QR_CODE, 600, 600)
+        if (!showWifi) draw(link)
+        else {
+            val (name, pass) = wifi()
+            val type = if (pass.isEmpty()) "nopass" else "WPA"
+            draw("WIFI:T:$type;S:${esc(name)};P:${esc(pass)};;")
+            url.text = "Step 1: scan to join $name\nStep 2: switch to Link QR"
+        }
+    }
+
+    private fun draw(data: String) {
+        val m = QRCodeWriter().encode(data, BarcodeFormat.QR_CODE, 600, 600)
         val px = IntArray(600 * 600) { if (m[it % 600, it / 600]) Color.BLACK else Color.WHITE }
         qr.setImageBitmap(Bitmap.createBitmap(px, 600, 600, Bitmap.Config.RGB_565))
+    }
+
+    private fun esc(v: String) = v.replace(Regex("""([\\;,:"])"""), """\\$1""")
+
+    private fun wifi(): Pair<String, String> {
+        val p = getPreferences(MODE_PRIVATE)
+        return p.getString("ssid", "")!! to p.getString("pass", "")!!
+    }
+
+    private fun editWifi() {
+        val (oldName, oldPass) = wifi()
+        val name = EditText(this).apply { hint = "Network name (SSID)"; setText(oldName) }
+        val pass = EditText(this).apply { hint = "Password (empty if open)"; setText(oldPass) }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(name)
+            addView(pass)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Wi-Fi details")
+            .setView(form)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                getPreferences(MODE_PRIVATE).edit()
+                    .putString("ssid", name.text.toString())
+                    .putString("pass", pass.text.toString())
+                    .apply()
+                showWifi = name.text.isNotEmpty()
+                refresh()
+            }
+            .show()
     }
 
     private fun localIp(): String? =
