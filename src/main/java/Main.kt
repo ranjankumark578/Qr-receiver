@@ -33,8 +33,7 @@ class MainActivity : Activity() {
     private var server: ReceiverServer? = null
     private lateinit var qr: ImageView
     private lateinit var url: TextView
-    private lateinit var preview: ImageView
-    private lateinit var video: VideoView
+    private lateinit var files: LinearLayout
     private lateinit var note: TextView
     private lateinit var wifiQr: ImageView
     private lateinit var wifiLabel: TextView
@@ -56,11 +55,7 @@ class MainActivity : Activity() {
             setTextIsSelectable(true)
             setPadding(0, 24, 0, 24)
         }
-        preview = ImageView(this).apply { adjustViewBounds = true }
-        video = VideoView(this).apply {
-            visibility = View.GONE
-            setOnClickListener { start() }
-        }
+        files = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         note = TextView(this).apply { textSize = 16f; setTextIsSelectable(true) }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -86,8 +81,7 @@ class MainActivity : Activity() {
                 text = "Send text to sender"
                 setOnClickListener { sendText() }
             }, -1, -2)
-            addView(preview, -1, -2)
-            addView(video, -1, 700)
+            addView(files, -1, -2)
             addView(note, -1, -2)
         }
         setContentView(ScrollView(this).apply { addView(box) })
@@ -148,6 +142,7 @@ class MainActivity : Activity() {
         val uri = data?.data
         if (requestCode != 1 || resultCode != RESULT_OK || uri == null) return
         server?.share(Outgoing(uri = uri, name = nameOf(uri)))
+        addRow(uri, "Sent: ${nameOf(uri)}")
         toast("Ready on sender page")
     }
 
@@ -259,27 +254,43 @@ class MainActivity : Activity() {
             ?.hostAddress
 
     private fun show(uri: Uri?, mime: String, msg: String?) {
-        video.stopPlayback()
-        video.visibility = View.GONE
-        preview.setImageDrawable(null)
-        note.text = msg ?: ""
-        when {
-            msg != null -> {
-                getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText("QR Receiver", msg))
-                toast("Text copied to clipboard")
-            }
-            mime.startsWith("video/") -> {
-                video.visibility = View.VISIBLE
-                video.setVideoURI(uri)
-                video.start()
-                toast("Saved to Movies/QRReceiver")
-            }
-            else -> {
-                preview.setImageURI(uri)
-                toast("Saved to Pictures/QRReceiver")
+        if (msg != null) {
+            note.text = msg
+            getSystemService(ClipboardManager::class.java)
+                .setPrimaryClip(ClipData.newPlainText("QR Receiver", msg))
+            toast("Text copied to clipboard")
+        } else if (uri != null) {
+            addRow(uri, "Received: ${nameOf(uri)}")
+            toast("Saved to gallery")
+        }
+    }
+
+    private fun addRow(uri: Uri, label: String) {
+        val thumb = ImageView(this)
+        try {
+            thumb.setImageBitmap(contentResolver.loadThumbnail(uri, android.util.Size(150, 150), null))
+        } catch (e: Exception) {
+            thumb.setImageResource(android.R.drawable.ic_menu_save)
+        }
+        val row = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 12, 0, 12)
+            addView(thumb, 150, 150)
+            addView(TextView(this@MainActivity).apply {
+                text = "$label\nTap to open"
+                setPadding(24, 0, 0, 0)
+            }, -1, -2)
+            setOnClickListener {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(uri, contentResolver.getType(uri))
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                } catch (e: Exception) {
+                    toast("No app can open this")
+                }
             }
         }
+        files.addView(row, 0)
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
@@ -299,6 +310,7 @@ class ReceiverServer(
         if (session.uri == "/info") return text(Response.Status.OK,
             if (out == null) "" else "${out.id}\n${if (out.text != null) "text" else "file"}\n${out.name}")
         if (session.uri == "/get" && out != null) return download(out)
+        if (session.uri == "/thumb" && out?.uri != null) return thumbnail(out.uri)
         if (session.uri != "/") return text(Response.Status.NOT_FOUND, "Not found")
         if (session.method == Method.GET)
             return newFixedLengthResponse(Response.Status.OK, "text/html; charset=utf-8", PAGE)
@@ -338,6 +350,16 @@ class ReceiverServer(
         } catch (e: Exception) {
             text(Response.Status.INTERNAL_ERROR, "File no longer available")
         }
+    }
+
+    private fun thumbnail(uri: Uri): Response = try {
+        val bytes = java.io.ByteArrayOutputStream()
+        context.contentResolver.loadThumbnail(uri, android.util.Size(160, 160), null)
+            .compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bytes)
+        newFixedLengthResponse(Response.Status.OK, "image/jpeg",
+            bytes.toByteArray().inputStream(), bytes.size().toLong())
+    } catch (e: Exception) {
+        text(Response.Status.NOT_FOUND, "No thumbnail")
     }
 
     private fun videoMime(file: File): String? {
@@ -393,7 +415,7 @@ class ReceiverServer(
 body{background:#111;color:#eee;font-family:sans-serif;text-align:center;padding:24px;margin:0}
 button,label,#box,textarea{display:block;box-sizing:border-box;width:100%;margin:16px 0;padding:24px;border:0;border-radius:14px;font-size:20px}
 label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
-#box{border:2px dashed #555;min-height:80px}textarea{background:#222;color:#eee;min-height:120px}[hidden]{display:none!important}
+#box{border:2px dashed #555;min-height:80px}textarea{background:#222;color:#eee;min-height:120px}[hidden]{display:none!important}a{color:#3b82f6;font-size:18px}.th{width:64px;height:64px;object-fit:cover;vertical-align:middle;border-radius:8px}
 </style></head><body>
 <label>Pick &amp; Send Photo / Video<input id="f" type="file" accept="image/*,video/*" hidden></label>
 <button id="p">Paste &amp; Send from Clipboard</button>
@@ -403,7 +425,8 @@ label{background:#3b82f6;color:#fff}button{background:#333;color:#fff}
 <p id="s"></p>
 <div id="in" hidden><h3>From receiver</h3>
 <textarea id="rt" readonly></textarea><button id="cp">Copy Text</button>
-<a id="dl" href="/get" style="color:#3b82f6;font-size:20px"></a></div>
+<img id="th" class="th" alt=""> <a id="dl" href="/get"></a></div>
+<div id="sent"></div>
 <script>
 var f=document.getElementById('f'),s=document.getElementById('s'),box=document.getElementById('box');
 function send(data,field){
@@ -411,9 +434,17 @@ function send(data,field){
   var d=new FormData();d.append(field||'file',data,'upload');
   var x=new XMLHttpRequest();x.open('POST','/');
   x.upload.onprogress=function(e){if(e.lengthComputable)s.textContent='Sending '+Math.round(e.loaded*100/e.total)+'%';};
-  x.onload=function(){s.textContent=x.status==200?'✅ Sent':'❌ '+x.responseText;};
+  x.onload=function(){s.textContent=x.status==200?'✅ Sent':'❌ '+x.responseText;
+    if(x.status==200&&field!=='text')addSent(data);};
   x.onerror=function(){s.textContent='❌ Receiver not reachable';};
   s.textContent='Sending…';x.send(d);
+}
+function addSent(file){
+  var u=URL.createObjectURL(file),row=document.createElement('p'),
+    m=document.createElement(file.type.startsWith('video/')?'video':'img'),a=document.createElement('a');
+  m.className='th';m.muted=true;m.preload='metadata';m.src=m.tagName==='VIDEO'?u+'#t=0.1':u;
+  a.href=u;a.download=file.name||'image.png';a.textContent=' ⬇ '+a.download;
+  row.append(m,a);document.getElementById('sent').prepend(row);
 }
 function sendText(v){if(v)send(new Blob([v],{type:'text/plain'}),'text');}
 var t=document.getElementById('t');
@@ -443,8 +474,10 @@ async function poll(){
     if(a[0]&&a[0]!==last){
       var isText=a[1]==='text';
       if(isText){rt.value=await (await fetch('/get',{cache:'no-store'})).text();cp.textContent='Copy Text';}
-      else dl.textContent='⬇ Download '+a[2];
-      rt.hidden=cp.hidden=!isText;dl.hidden=isText;
+      else{dl.textContent='⬇ Download '+a[2];
+        var th=document.getElementById('th');th.hidden=false;
+        th.onerror=function(){th.hidden=true;};th.src='/thumb?'+a[0];}
+      rt.hidden=cp.hidden=!isText;dl.hidden=isText;if(isText)document.getElementById('th').hidden=true;
       document.getElementById('in').hidden=false;last=a[0];
     }}catch(e){}
   setTimeout(poll,2000);
